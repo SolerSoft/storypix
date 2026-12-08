@@ -6,6 +6,7 @@ use crate::media::{self, ffmpeg};
 use crate::model::{Project, Slide};
 use crate::render::{self, ImgAsset, SlideAssets};
 use crate::timeline::{self, FrameSpec, Timeline};
+use crate::yuv;
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -77,30 +78,28 @@ struct VideoReader {
 }
 
 /// Frames read ahead per clip (about 33 MB each at 4K).
-const CLIP_QUEUE: usize = 4;
+const CLIP_QUEUE: usize = 2;
 
 impl VideoReader {
     fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32, grade: Option<[f32; 12]>) -> Result<Self> {
+        // Ordinary video comes through the pipe as YUV, which is much smaller than RGBA.
+        let yuv = is_420(path);
+        let (convert, pix_fmt) = if yuv {
+            (":out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd,setsar=1,format=yuv420p", "yuv420p")
+        } else {
+            (":flags=bicubic,setsar=1", "rgba")
+        };
         let mut c = ffmpeg();
         if start > 0.0 {
             c.args(["-ss", &format!("{start:.3}")]);
         }
         c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(path);
         c.args(["-t", &format!("{:.3}", dur.max(0.05))]);
-        c.args([
-            "-an",
-            "-vf",
-            &format!("fps={fps},scale={w}:{h}:flags=bicubic,setsar=1"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ]);
+        c.args(["-an", "-vf", &format!("fps={fps},scale={w}:{h}{convert}"), "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let out = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(CLIP_QUEUE);
-        let thread = std::thread::spawn(move || read_clip(out, w, h, grade, tx));
+        let thread = std::thread::spawn(move || read_clip(out, w, h, yuv, grade, tx));
         Ok(Self { child, frames: Some(rx), thread: Some(thread), idx: -1, last: None })
     }
 
@@ -118,18 +117,43 @@ impl VideoReader {
     }
 }
 
+/// True for plain 4:2:0 video, which loses nothing by being piped as yuv420p. Clips with
+/// transparency, RGB or finer colour detail keep the RGBA path.
+fn is_420(path: &Path) -> bool {
+    media::command(&media::tools().ffprobe)
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe,fd", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=pix_fmt", "-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            let fmt = String::from_utf8_lossy(&o.stdout);
+            matches!(fmt.lines().next(), Some("yuv420p" | "yuvj420p" | "yuv420p10le" | "yuv420p12le" | "nv12" | "p010le"))
+        })
+}
+
 /// Runs until the clip ends or the reader is dropped.
-fn read_clip(mut out: ChildStdout, w: u32, h: u32, grade: Option<[f32; 12]>, frames: SyncSender<Pixmap>) {
+fn read_clip(mut out: ChildStdout, w: u32, h: u32, yuv: bool, grade: Option<[f32; 12]>, frames: SyncSender<Pixmap>) {
     let size = tiny_skia::IntSize::from_wh(w, h).unwrap();
+    let (w, h) = (w as usize, h as usize);
+    let mut planes = vec![0u8; if yuv { yuv::frame_len(w, h) } else { 0 }];
     loop {
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        if out.read_exact(&mut buf).is_err() {
-            return;
+        let mut rgba = vec![0u8; w * h * 4];
+        if yuv {
+            if out.read_exact(&mut planes).is_err() {
+                return;
+            }
+            yuv::to_rgba(&planes, w, h, &mut rgba);
+        } else {
+            if out.read_exact(&mut rgba).is_err() {
+                return;
+            }
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
         }
-        for px in buf.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let Some(mut frame) = Pixmap::from_vec(buf, size) else { return };
+        let Some(mut frame) = Pixmap::from_vec(rgba, size) else { return };
         if let Some(m) = &grade {
             render::apply_grade(&mut frame, m);
         }
@@ -334,7 +358,7 @@ fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, prog
     let chunk = rayon::current_num_threads().clamp(4, 12);
     let written = AtomicU64::new(0);
     let result: Result<()> = std::thread::scope(|scope| {
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<Pixmap>(chunk);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Pixmap>(chunk / 2);
         let written = &written;
         let writer = scope.spawn(move || write_frames(stdin, frame_rx, cancel, written));
         let rendered = render_frames(job, chunk as u64, frame_tx, written, cancel, progress);
