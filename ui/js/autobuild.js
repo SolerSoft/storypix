@@ -31,7 +31,7 @@ function initState() {
     lengthMode: "music", customMin: 5, alignToBeat: !!app.project.settings.alignToBeat,
     secPerSlide: 4.5, mix: "balanced", maxClip: 10, videoSound: false,
     transitions: "mixed", kenBurns: true, style: "frame", skipDupes: true,
-    order: "date", sectionTitles: true,
+    order: "date", folders: "sections", sectionTitles: true,
     openTitle: `Our Year ${year}`, openSub: "", closeTitle: "Thanks for an amazing year!",
     overflow: "pick", underflow: "longer", mode: "replace", seed: 12345,
   };
@@ -107,7 +107,10 @@ async function chooseFolder(rerender) {
 
 function gatherSections() {
   const groups = W.source === "library" ? (W.libGroups ||= libraryGroups()) : W.groups;
-  return groups.filter((g) => g.include).map((g) => {
+  let picked = groups.filter((g) => g.include);
+  // mixed: one section holding everything, so the order runs across folders
+  if (W.folders === "mixed" && picked.length > 1) picked = [{ name: "", items: picked.flatMap((g) => g.items) }];
+  return picked.map((g) => {
     let items = g.items.slice();
     if (W.order === "date") items.sort((a, b) => (a.date || 0) - (b.date || 0) || a.name.localeCompare(b.name, undefined, { numeric: true }));
     else items.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -342,16 +345,17 @@ function renderLeft(el, rr) {
 
   const groups = W.source === "library" ? (W.libGroups ||= libraryGroups()) : W.groups;
   const groupList = h("div", { class: "ab-groups" });
+  const mixed = W.folders === "mixed" && groups.length > 1; // section order and titles don't apply
   if (W.source === "folder" && !W.folder) groupList.append(h("p", { class: "muted" }, "No folder chosen yet."));
   groups.forEach((g, i) => {
     const mv = (d) => { const a = groups; const [x] = a.splice(i, 1); a.splice(Math.max(0, Math.min(a.length, i + d)), 0, x); rr(); };
     groupList.append(h("div", { class: `ab-group ${g.include ? "" : "off"}` },
       h("input", { type: "checkbox", checked: g.include, title: "Include this folder", onchange: (e) => { g.include = e.target.checked; rr(); } }),
       h("span", { class: "ab-order" }, i + 1),
-      h("input", { type: "text", class: "grow", value: g.name, title: "Section title shown in the show", onchange: (e) => { g.name = e.target.value; rr(); } }),
+      h("input", { type: "text", class: "grow", value: g.name, disabled: mixed, title: "Section title shown in the show", onchange: (e) => { g.name = e.target.value; rr(); } }),
       h("span", { class: "muted small nowrap" }, `📷 ${g.photos}  🎬 ${g.videos}`),
-      h("button", { class: "icon-btn", disabled: i === 0, title: "Earlier in the show", onclick: () => mv(-1) }, "↑"),
-      h("button", { class: "icon-btn", disabled: i === groups.length - 1, title: "Later in the show", onclick: () => mv(1) }, "↓")));
+      h("button", { class: "icon-btn", disabled: mixed || i === 0, title: "Earlier in the show", onclick: () => mv(-1) }, "↑"),
+      h("button", { class: "icon-btn", disabled: mixed || i === groups.length - 1, title: "Later in the show", onclick: () => mv(1) }, "↓")));
   });
 
   const songs = h("div", { class: "ab-songs" });
@@ -369,9 +373,13 @@ function renderLeft(el, rr) {
       h("button", { class: "btn primary", onclick: () => chooseFolder(rr) }, W.folder ? "Choose a different folder…" : "Choose folder…"),
       h("span", { class: "muted small path grow" }, W.folder || "")) : null,
     W.probing ? h("div", { class: "busy inline" }, h("span", { class: "spinner" }), "Reading photo dates and video lengths…") : null,
-    groups.length > 1 ? h("p", { class: "muted small" }, "Sub-folders become sections of the show. Untick to leave one out, use the arrows to set the order, and rename the titles if you like.") : null,
+    groups.length > 1 ? h("div", { class: "row wrap" },
+      h("span", { class: "lbl" }, "Sub-folders"), radio("folders", "sections", "Each is its own section"), radio("folders", "mixed", "Mix everything together")) : null,
+    groups.length > 1 ? h("p", { class: "muted small" }, mixed
+      ? "Photos and videos from all ticked folders are put in one order. Untick a folder to leave it out."
+      : "Untick to leave one out, use the arrows to set the order, and rename the titles if you like.") : null,
     groupList,
-    groups.length > 1 ? h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.sectionTitles, onchange: (e) => set("sectionTitles", e.target.checked) }), "Show a title slide at the start of each section") : null,
+    groups.length > 1 && !mixed ? h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.sectionTitles, onchange: (e) => set("sectionTitles", e.target.checked) }), "Show a title slide at the start of each section") : null,
     h("div", { class: "row wrap" },
       h("span", { class: "lbl" }, "Order photos by"), radio("order", "date", "Date taken"), radio("order", "name", "File name")),
     h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.skipDupes, onchange: (e) => set("skipDupes", e.target.checked) }), "Skip near-duplicates (burst shots taken within 2 seconds)"),
