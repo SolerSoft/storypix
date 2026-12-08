@@ -484,6 +484,21 @@ pub fn decode_audio(path: &Path, start: f64, dur: Option<f64>) -> Result<Vec<f32
     Ok(samples)
 }
 
+/// Decodes a whole audio file to mono f32 PCM at `rate` Hz (for analysis, e.g. beat detection).
+pub fn decode_audio_mono(path: &Path, rate: u32) -> Result<Vec<f32>> {
+    let mut c = ffmpeg();
+    c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(path);
+    c.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "-"]);
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut buf = vec![];
+    child.stdout.take().unwrap().read_to_end(&mut buf)?;
+    let status = child.wait()?;
+    if !status.success() || buf.is_empty() {
+        anyhow::bail!("couldn't decode {}", path.display());
+    }
+    Ok(buf.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
 /// Lists a folder: files directly inside the root are group "", files in any
 /// sub folder are grouped by their top-level sub folder name.
 pub fn list_folder(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
