@@ -13,6 +13,7 @@ function mulberry32(a) {
   return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 const MIX = {
+  single: { label: "One photo per slide", pref: 1, max: 1 },
   singles: { label: "Mostly one photo per slide", pref: 1.25, max: 2 },
   balanced: { label: "Balanced mix (1–4 per slide)", pref: 2.2, max: 4 },
   collage: { label: "Lots of collages (3–6 per slide)", pref: 3.6, max: 6 },
@@ -177,7 +178,7 @@ function plan() {
   let S = P ? sFor(P) : 0;
   let keep = P, situation = "ok", fit = true;
   const k0 = S > 0 ? P / S : Infinity;
-  const minK = { singles: 1, balanced: 1.6, collage: 3 }[W.mix];
+  const minK = { single: 1, singles: 1, balanced: 1.6, collage: 3 }[W.mix];
   const maxSlideDur = Math.max(d * 1.9, 9);
   if (P && (avail <= d || S < 1 || k0 > mix.max)) {
     situation = avail <= d ? "videos" : "many";
@@ -185,7 +186,7 @@ function plan() {
       keep = Math.min(P, Math.max(1, Math.floor((mix.pref * avail) / (denom + mix.pref * 0.12 * d))));
       S = Math.max(1, Math.round(keep / mix.pref));
     } else if (W.overflow === "faster" && avail > d) {
-      S = Math.max(Math.ceil(P / 9), Math.round(Math.max(1, sFor(P))));
+      S = mix.max === 1 ? P : Math.max(Math.ceil(P / 9), Math.round(Math.max(1, sFor(P))));
     } else {
       S = Math.ceil(P / mix.pref);
       fit = false;
@@ -435,7 +436,7 @@ function renderSummary(el, rr) {
     const r = (val, label) => h("label", { class: "radio" }, h("input", { type: "radio", name: "overflow", checked: W.overflow === val, onchange: () => { W.overflow = val; rr(); } }), label);
     opts.push(h("div", { class: "ab-opts" },
       r("pick", `Use a selection of the best-spread photos (keeps the length)`),
-      r("faster", "Use them all, with more photos on each slide"),
+      r("faster", W.mix === "single" ? "Use them all, with less time on each photo" : "Use them all, with more photos on each slide"),
       r("longer", "Use them all and let the show run longer than the music")));
   } else if (p.situation === "few") {
     opts.push(h("div", { class: "note" }, `There are fewer photos than the length needs at ${W.secPerSlide}s per slide.`));
