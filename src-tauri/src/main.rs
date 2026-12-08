@@ -67,6 +67,15 @@ fn app_info(state: State<AppState>, app: AppHandle) -> AppInfo {
     }
 }
 
+/// "Mac", "NVIDIA", "AMD" or "Intel" when the graphics hardware can encode video, for the export dialog.
+#[tauri::command]
+async fn hardware_encoder_name() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| storypix_engine::encode::hardware_encoder(1920, 1080, 30).map(|e| e.label().to_string()))
+        .await
+        .ok()
+        .flatten()
+}
+
 #[tauri::command]
 async fn pick_files(kind: String, window: tauri::WebviewWindow) -> Vec<String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -455,6 +464,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            hardware_encoder_name,
             pick_files,
             pick_folder,
             pick_save,

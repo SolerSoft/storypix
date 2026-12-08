@@ -1,10 +1,11 @@
 //! Full video export: renders every frame and pipes it to ffmpeg (H.264 MP4).
 
 use crate::audio;
+use crate::encode::{self, HwEncoder};
 use crate::media::{self, ffmpeg};
 use crate::model::{Project, Slide};
 use crate::render::{self, ImgAsset, SlideAssets};
-use crate::timeline::{self, FrameSpec};
+use crate::timeline::{self, FrameSpec, Timeline};
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -32,8 +33,8 @@ pub struct ExportRequest {
     pub preset: String,
     /// The user has agreed to use files on network shares (\\\\server\\share).
     pub allow_network: bool,
-    /// "x264" (software, best quality per MB), "hardware" (the Mac's video hardware via
-    /// VideoToolbox, much faster on older Macs) or "auto" (hardware on a Mac when available).
+    /// "x264" (processor, best quality per MB), or "hardware" / "auto" (the Mac's video
+    /// hardware or an NVIDIA, AMD or Intel graphics chip when it works, much faster; otherwise x264).
     pub encoder: String,
 }
 impl Default for ExportRequest {
@@ -227,34 +228,55 @@ pub fn export(req: &ExportRequest, cancel: &AtomicBool, progress: impl Fn(Progre
         return Err(anyhow!("Export cancelled"));
     }
 
-    // ---- encoder
+    // ---- video
     let out_path = PathBuf::from(&req.out_path);
+    let job = VideoJob { req, project, tl: &tl, wav: &wav, out_path: &out_path, w, h, fps, frames };
+    let hw = encode::choose(&req.encoder, w, h, fps);
+    let mut result = encode_video(&job, hw, cancel, &progress);
+    // A graphics card can still refuse a real export (driver trouble, too many programs using
+    // it). If that happens right at the start, do the export on the processor instead.
+    if hw.is_some() && !cancel.load(Ordering::Relaxed) && matches!(&result, Err((_, written)) if *written <= 2 * fps as u64) {
+        result = encode_video(&job, None, cancel, &progress);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err((e, _)) = result {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(e);
+    }
+    progress(Progress { phase: "Done".into(), frac: 1.0, frame: frames, frames, eta: 0.0 });
+    Ok(())
+}
+
+struct VideoJob<'a> {
+    req: &'a ExportRequest,
+    project: &'a Project,
+    tl: &'a Timeline,
+    wav: &'a Path,
+    out_path: &'a Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+    frames: u64,
+}
+
+/// Render every frame into one ffmpeg run. On failure also returns how many frames the
+/// encoder had accepted.
+fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, progress: &impl Fn(Progress)) -> Result<(), (anyhow::Error, u64)> {
+    let &VideoJob { req, project, tl, wav, out_path, w, h, fps, frames } = job;
     let mut enc = ffmpeg()
         .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-protocol_whitelist", "pipe,fd", "-i", "-"])
         .args(["-protocol_whitelist", "file,pipe,fd", "-i"])
-        .arg(&wav)
-        .args([
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-        ])
-        .args(video_codec_args(req, w, h, fps))
-        .args([
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            "-shortest",
-        ])
-        .arg(&out_path)
+        .arg(wav)
+        .args(["-map", "0:v", "-map", "1:a"])
+        .args(encode::codec_args(hw, req.crf, &req.preset, w, h, fps))
+        .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest"])
+        .arg(out_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Could not start ffmpeg, the video engine that comes with StoryPix. Try reinstalling StoryPix.")?;
+        .context("Could not start ffmpeg, the video engine that comes with StoryPix. Try reinstalling StoryPix.")
+        .map_err(|e| (e, 0))?;
     let mut stdin = enc.stdin.take().unwrap();
     let mut stderr = enc.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
@@ -275,7 +297,7 @@ pub fn export(req: &ExportRequest, cancel: &AtomicBool, progress: impl Fn(Progre
             }
             let f1 = (f0 + batch).min(frames);
             let specs: Vec<FrameSpec> = (f0..f1)
-                .map(|f| timeline::frame_at(project, &tl, f as f64 / fps as f64).unwrap())
+                .map(|f| timeline::frame_at(project, tl, f as f64 / fps as f64).unwrap())
                 .collect();
             // slides needed in this batch
             let mut needed: Vec<usize> = specs.iter().flat_map(|s| [Some(s.b), s.a.map(|a| a.0)]).flatten().collect();
@@ -368,71 +390,11 @@ pub fn export(req: &ExportRequest, cancel: &AtomicBool, progress: impl Fn(Progre
     if result.is_err() {
         let _ = enc.kill();
     }
-    let status = enc.wait()?;
+    let status = enc.wait().map_err(|e| (e.into(), f0))?;
     let errtext = err_thread.join().unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp);
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&out_path);
-        return Err(e);
-    }
+    result.map_err(|e| (e, f0))?;
     if !status.success() {
-        return Err(anyhow!("ffmpeg failed: {}", errtext.lines().rev().take(5).collect::<Vec<_>>().join(" | ")));
+        return Err((anyhow!("ffmpeg failed: {}", errtext.lines().rev().take(5).collect::<Vec<_>>().join(" | ")), f0));
     }
-    progress(Progress { phase: "Done".into(), frac: 1.0, frame: frames, frames, eta: 0.0 });
     Ok(())
-}
-
-
-/// True when this ffmpeg can encode H.264 with the Mac's video hardware (VideoToolbox).
-/// Checked once with a tiny test encode; always false on Windows/Linux.
-pub fn hardware_encoder_available() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        if !cfg!(target_os = "macos") {
-            return false;
-        }
-        ffmpeg()
-            .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:d=0.2", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "1M", "-f", "null", "-"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
-}
-
-/// Video encoder settings for the finished MP4.
-fn video_codec_args(req: &ExportRequest, w: u32, h: u32, fps: u32) -> Vec<String> {
-    let want_hw = match req.encoder.as_str() {
-        "hardware" => true,
-        "x264" => false,
-        _ => cfg!(target_os = "macos"),
-    };
-    if want_hw && hardware_encoder_available() {
-        // Bitrate scaled from ~12 Mbit/s for 1080p30 at "High"; lower CRF = higher quality = more bits.
-        let base = match req.crf {
-            0..=16 => 16.0,
-            17..=19 => 12.0,
-            _ => 8.0,
-        };
-        let scale = (w as f64 * h as f64 * fps as f64) / (1920.0 * 1080.0 * 30.0);
-        let kbps = ((base * scale.max(0.25)) * 1000.0).round() as u64;
-        return vec![
-            "-c:v".into(), "h264_videotoolbox".into(),
-            "-b:v".into(), format!("{kbps}k"),
-            "-maxrate".into(), format!("{}k", kbps * 3 / 2),
-            "-bufsize".into(), format!("{}k", kbps * 2),
-            "-profile:v".into(), "high".into(),
-            "-allow_sw".into(), "1".into(),
-            "-g".into(), (fps * 2).to_string(),
-            "-pix_fmt".into(), "yuv420p".into(),
-        ];
-    }
-    vec![
-        "-c:v".into(), "libx264".into(),
-        "-preset".into(), req.preset.clone(),
-        "-crf".into(), req.crf.to_string(),
-        "-pix_fmt".into(), "yuv420p".into(),
-        "-profile:v".into(), "high".into(),
-    ]
 }

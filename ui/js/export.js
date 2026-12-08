@@ -4,7 +4,6 @@ import { app, netHosts } from "./state.js";
 import { api, listen } from "./backend.js";
 import { computeTimeline, fmtTime, slideKind, musicSchedule } from "./model.js";
 import { drawTexts } from "./render.js";
-import { IS_MAC } from "./platform.js";
 
 let handlers = null;
 let listening = false;
@@ -45,9 +44,11 @@ export async function openExport() {
   const res = h("select", {}, RES.map((r) => h("option", { value: r.id, selected: r.id === lsGet("ps.res", "1920x1080") }, r.label)));
   const fps = h("select", {}, [25, 30, 60].map((f) => h("option", { value: f, selected: String(f) === lsGet("ps.fps", "30") }, `${f} frames/sec${f === 30 ? " (recommended)" : ""}`)));
   const qual = h("select", {}, QUAL.map((q) => h("option", { value: q.id, selected: q.id === lsGet("ps.q", "high") }, q.label)));
-  // Macs: the built-in video hardware is several times faster than software encoding, especially on older Macs.
-  const enc = IS_MAC ? h("select", {}, [
-    ["hardware", "Fast — uses this Mac's video hardware (recommended)"],
+  // The Mac's video hardware or a graphics card is several times faster than software encoding.
+  const hw = await api.hardwareEncoder().catch(() => null);
+  const hwName = hw === "Mac" ? "this Mac's video hardware" : hw === "Intel" ? "your Intel graphics" : `your ${hw} graphics card`;
+  const enc = hw ? h("select", {}, [
+    ["hardware", `Fast — uses ${hwName} (recommended)`],
     ["x264", "Smaller file — slower, uses the processor"],
   ].map(([v, l]) => h("option", { value: v, selected: v === lsGet("ps.enc", "hardware") }, l))) : null;
   const notes = [];

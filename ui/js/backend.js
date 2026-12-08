@@ -25,6 +25,7 @@ export function fileSrc(path) {
 
 export const api = {
   info: () => invoke("app_info"),
+  hardwareEncoder: () => invoke("hardware_encoder_name"),
   pickFiles: (kind = "media") => invoke("pick_files", { kind }),
   pickFolder: () => invoke("pick_folder"),
   pickSave: (kind, defaultName) => invoke("pick_save", { kind, defaultName }),

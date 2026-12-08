@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod encode;
 pub mod export;
 pub mod media;
 pub mod model;
