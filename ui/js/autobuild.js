@@ -244,7 +244,9 @@ function plan() {
   secs.forEach((sec) => {
     const photos = sec.items.filter((x) => x.m.kind === "image");
     if (multi && W.sectionTitles && sec.items.length) slides.push(title(sec.name));
-    const m = photos.length ? Math.max(1, Math.min(photos.length, Math.round((S * photos.length) / Math.max(1, keptP)))) : 0;
+    // One photo per slide can't share S out by folder: rounding the folder quotas can keep more photos than S.
+    const share = Math.round((S * photos.length) / Math.max(1, keptP));
+    const m = mix.max === 1 || !photos.length ? photos.length : Math.max(1, Math.min(photos.length, share));
     // group sizes
     const sizes = [];
     let rem = photos.length;
