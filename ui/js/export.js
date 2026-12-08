@@ -4,6 +4,7 @@ import { app, netHosts } from "./state.js";
 import { api, listen } from "./backend.js";
 import { computeTimeline, fmtTime, slideKind, musicSchedule } from "./model.js";
 import { drawTexts } from "./render.js";
+import { loadFonts } from "./fonts.js";
 import { IS_MAC } from "./platform.js";
 
 let handlers = null;
@@ -109,6 +110,7 @@ async function runExport({ path, w, h: hh, fps, crf, preset, encoder = "x264" })
   // 1. text overlays
   const overlays = {};
   try {
+    await loadFonts();
     const c = document.createElement("canvas");
     c.width = w; c.height = hh;
     const ctx = c.getContext("2d");

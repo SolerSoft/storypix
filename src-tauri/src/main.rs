@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fonts;
+
 use storypix_engine::{export, media, model::MediaItem};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -65,6 +67,11 @@ fn app_info(state: State<AppState>, app: AppHandle) -> AppInfo {
         cache_dir: state.cache_dir.to_string_lossy().into(),
         version: app.package_info().version.to_string(),
     }
+}
+
+#[tauri::command]
+async fn list_fonts() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(fonts::installed_families).await.unwrap_or_default()
 }
 
 #[tauri::command]
@@ -455,6 +462,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            list_fonts,
             pick_files,
             pick_folder,
             pick_save,

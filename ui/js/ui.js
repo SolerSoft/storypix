@@ -7,7 +7,8 @@ export function h(tag, attrs = {}, ...kids) {
     if (k === "class") el.className = v;
     else if (k === "style" && typeof v === "object") { for (const [sk, sv] of Object.entries(v)) { if (sk.startsWith("--")) el.style.setProperty(sk, sv); else el.style[sk] = sv; } }
     else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
-    else if (k in el && typeof v !== "string") el[k] = v;
+    // a <textarea> ignores a "value" attribute, so its text has to be set as a property
+    else if (k in el && (typeof v !== "string" || (k === "value" && tag === "textarea"))) el[k] = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
   for (const c of kids.flat(Infinity)) {
@@ -136,13 +137,16 @@ export function slider({ label, min, max, step = 0.01, value, fmt = (v) => v, on
   const percent = String(fmt(1)).includes("%");
   const box = h("input", { type: "text", class: "val-input", value: fmt(value), title: "Type a value and press Enter" });
   const inp = h("input", { type: "range", min, max, step, value });
-  inp.addEventListener("input", () => { box.value = fmt(+inp.value); oninput?.(+inp.value); });
+  // a typed value can go past the ends of the track, where the range input would clamp it
+  let current = value;
+  inp.addEventListener("input", () => { current = +inp.value; box.value = fmt(current); oninput?.(current); });
   inp.addEventListener("change", () => onchange?.(+inp.value));
   const commit = () => {
     let v = parseTyped(box.value, percent);
-    if (isNaN(v)) { box.value = fmt(+inp.value); return; }
+    if (isNaN(v)) { box.value = fmt(current); return; }
     v = Math.min(typedMax ?? max, Math.max(typedMin ?? min, v));
     if (step >= 1) v = Math.round(v); else v = Math.round(v * 1000) / 1000;
+    current = v;
     inp.value = v;
     box.value = fmt(v);
     oninput?.(v);
@@ -151,12 +155,11 @@ export function slider({ label, min, max, step = 0.01, value, fmt = (v) => v, on
   box.addEventListener("focus", () => box.select());
   box.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); box.blur(); }
-    if (e.key === "Escape") { box.value = fmt(+inp.value); box.blur(); }
+    if (e.key === "Escape") { box.value = fmt(current); box.blur(); }
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       const d = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? step * 10 : step);
-      const cur = +inp.value;
-      box.value = fmt(Math.min(typedMax ?? max, Math.max(typedMin ?? min, cur + d)));
+      box.value = fmt(Math.min(typedMax ?? max, Math.max(typedMin ?? min, current + d)));
       commit();
     }
     e.stopPropagation();

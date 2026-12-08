@@ -1,13 +1,14 @@
 // Right panel: settings for the selected text box, photo box and slide.
 import { h, toast, slider, select, field, confirmBox } from "./ui.js";
 import { app, on, change, currentSlide, currentTile, currentText, selectedSlides, selectItem, beginGesture, gestureUpdate, endGesture, applyLayout, applyStylePreset, emit } from "./state.js";
-import { fontLabel, TRANSITIONS, MOTIONS, FONTS, LAYOUTS, STYLE_PRESETS, layoutRects, fmtTime, slideKind, newText, GRADE_LOOKS, GRADE_PRESETS, emptyGrade, isGraded } from "./model.js";
+import { TRANSITIONS, MOTIONS, LAYOUTS, STYLE_PRESETS, layoutRects, fmtTime, slideKind, newText, GRADE_LOOKS, GRADE_PRESETS, emptyGrade, isGraded } from "./model.js";
 import { bestLayout } from "./layoutfit.js";
 import { addTextBox, addPhotoBox } from "./editor.js";
 import { fileSrc } from "./backend.js";
 import { assets } from "./assets.js";
 import { openTrim } from "./trim.js";
 import { openZoomSpot } from "./zoomspot.js";
+import { fontSelect, loadFonts } from "./fonts.js";
 
 let root, layoutCount = null;
 
@@ -23,6 +24,8 @@ export function initProps(el) {
     });
   });
   render();
+  // once the installed fonts are in, fill the menu and redraw any text using them
+  loadFonts().then(() => { render(); emit("change", { light: true }); });
 }
 
 const live = (fn) => (v) => { beginGesture(); fn(v); gestureUpdate(); };
@@ -51,8 +54,8 @@ function textPanel(s, t) {
   const bgVal = !t.bg ? "none" : t.bg.startsWith("rgba(0,0,0") ? "dark" : t.bg.startsWith("rgba(255,255,255") ? "light" : "custom";
   return section("✎ Text",
     ta,
-    field("Font", select([...new Set([...FONTS, t.font])].map((f) => ({ id: f, label: fontLabel(f) })), t.font, (v) => change(() => { t.font = v; }))),
-    slider({ label: "Size", min: 16, max: 240, step: 1, value: t.size, fmt: (v) => `${v}`, oninput: live((v) => { t.size = v; }), onchange: endGesture }),
+    field("Font", fontSelect(t.font, (v) => change(() => { t.font = v; }))),
+    slider({ label: "Size", min: 16, max: 400, typedMax: 2000, step: 1, value: t.size, fmt: (v) => `${v}`, oninput: live((v) => { t.size = v; }), onchange: endGesture }),
     h("div", { class: "row" }, h("span", { class: "lbl" }, "Colour"),
       h("input", { type: "color", value: t.color, oninput: live((e) => { t.color = e.target.value; }), onchange: endGesture }),
       h("button", { class: `tog ${t.bold ? "on" : ""}`, onclick: () => change(() => { t.bold = !t.bold; }) }, h("b", {}, "B")),

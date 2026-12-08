@@ -244,7 +244,7 @@ async function startup() {
 document.addEventListener("keydown", (e) => {
   if (document.querySelector(".modal-back")) return;
   const tag = (e.target.tagName || "").toLowerCase();
-  const typing = tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable;
+  const typing = tag === "input" || tag === "textarea" || tag === "select" || tag === "option" || e.target.isContentEditable;
   const ctrl = e.ctrlKey || e.metaKey;
   if (ctrl && e.key.toLowerCase() === "s") { e.preventDefault(); saveShow(e.shiftKey); return; }
   if (ctrl && e.key.toLowerCase() === "o") { e.preventDefault(); openShow(); return; }

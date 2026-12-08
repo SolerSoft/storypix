@@ -16,3 +16,4 @@ rayon = "1"
 anyhow = "1"
 base64 = "0.22"
 storypix-engine = { path = "../engine" }
+fontdb = "0.24"

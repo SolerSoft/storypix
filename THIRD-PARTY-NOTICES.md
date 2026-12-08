@@ -36,5 +36,6 @@ The app itself is built with [Tauri](https://tauri.app) (MIT / Apache-2.0),
 [image](https://github.com/image-rs/image) (MIT / Apache-2.0),
 [kamadak-exif](https://github.com/kamadak/exif-rs) (BSD-2-Clause),
 [rayon](https://github.com/rayon-rs/rayon), [serde](https://serde.rs),
-[chrono](https://github.com/chronotope/chrono), [rfd](https://github.com/PolyMeilex/rfd)
+[chrono](https://github.com/chronotope/chrono),
+[fontdb](https://github.com/RazrFalcon/fontdb) (MIT), [rfd](https://github.com/PolyMeilex/rfd)
 (all MIT / Apache-2.0) and their dependencies.

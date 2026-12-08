@@ -108,7 +108,7 @@ Save with Ctrl+S to keep a `.storypix` file.
 - Layouts with 1–9 photos per slide, free resize / move / rotate, snapping guides
 - Frame styles: clean, white frame, rounded, polaroid (tilted), thin line
 - 19 transitions, Ken Burns pan & zoom, blurred backgrounds behind portrait photos
-- Text boxes with fonts, outline, shadow, backing band, fade / rise animation
+- Text boxes with any installed font, outline, shadow, backing band, fade / rise animation
 - Music playlist with crossfades, trim, per-song volume, "fit show to music"
 - Colour for each photo or video: Warm, Cool, Vivid, Faded, Black & white and Old photo looks,
   plus brightness, contrast, colour strength and warmth (copy to a slide or the whole show)
