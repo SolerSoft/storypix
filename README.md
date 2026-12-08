@@ -15,7 +15,7 @@ shows no security warnings, and updates itself.
 ffmpeg video engine) is inside.
 
 No-install option: download **StoryPix-portable.zip**, unzip anywhere, run `StoryPix.exe`
-(keep `ffmpeg.exe` and `ffprobe.exe` next to it).
+(keep `ffmpeg.exe`, `ffprobe.exe` and the `models` folder next to it).
 
 ### Mac (beta)
 
@@ -110,6 +110,8 @@ Save with Ctrl+S to keep a `.storypix` file.
 - 19 transitions, Ken Burns pan & zoom, blurred backgrounds behind portrait photos
 - Text boxes with fonts, outline, shadow, backing band, fade / rise animation
 - Music playlist with crossfades, trim, per-song volume, "fit show to music"
+- Beat detection (on your computer, no internet): "Align to the beat" times every slide change
+  to the music
 - Colour for each photo or video: Warm, Cool, Vivid, Faded, Black & white and Old photo looks,
   plus brightness, contrast, colour strength and warmth (copy to a slide or the whole show)
 - Video clips: trim, mute / unmute, volume; music automatically dips under clip sound
@@ -124,6 +126,8 @@ Save with Ctrl+S to keep a `.storypix` file.
 - `engine/` — Rust renderer (tiny-skia compositor, ffmpeg piping, audio mixer)
 - `src-tauri/` — Tauri 2 desktop shell
 - `ui/` — plain HTML/CSS/JS editor (no build step)
+- `src-tauri/models/` — the beat detection model, bundled with the app (not in the repository; the
+  first build downloads it and checks its SHA-256 fingerprint, so that build needs internet)
 
 Build locally on Windows: install Rust, put `ffmpeg-x86_64-pc-windows-msvc.exe` and
 `ffprobe-x86_64-pc-windows-msvc.exe` in `src-tauri/binaries/`, then

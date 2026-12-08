@@ -31,6 +31,7 @@ export async function importPaths(paths, { silent = false } = {}) {
 export function initLibrary(el) {
   root = el;
   on("change", (d) => { if (!d?.light) render(); });
+  on("beats", () => { if (tab === "music") render(); });
   on("libtab", (t) => { tab = t; lastSig = ""; render(); });
   assets.onLoad(() => updateThumbs());
   render();

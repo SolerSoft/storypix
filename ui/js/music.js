@@ -1,9 +1,12 @@
 // Music tab: soundtrack playlist + audio settings.
-import { h, toast, slider, timeInput } from "./ui.js";
-import { app, change, addMediaItems, beginGesture, gestureUpdate, endGesture, currentIndex } from "./state.js";
+import { h, toast, slider, timeInput, confirmBox } from "./ui.js";
+import { app, change, emit, addMediaItems, beginGesture, gestureUpdate, endGesture, currentIndex } from "./state.js";
 import { api } from "./backend.js";
 import { assets } from "./assets.js";
 import { uid, fmtTime, computeTimeline, musicSchedule, slideKind } from "./model.js";
+
+import { beatAlign, lengthsOf, restoreLengths, tempoOf } from "./beatfit.js";
+import { hasBeats, detecting, overallProgress, runDetection, cancelDetection, reportErrors, askToDetect } from "./beats.js";
 
 let previewAudio = null;
 
@@ -31,6 +34,83 @@ export function fitShowTo(p, target) {
     if (Math.abs(computeTimeline(p).total - target) < 0.05) break;
   }
   return true;
+}
+
+function saveBeats(results, alsoDo) {
+  if (!results.size && !alsoDo) return;
+  change((p) => {
+    for (const m of p.media) if (results.has(m.id)) m.beats = results.get(m.id);
+    alsoDo?.(p);
+  });
+}
+
+const songsWithoutBeats = () => [...new Set(app.project.music.map((t) => app.mediaById.get(t.mediaId)))].filter((m) => m && !hasBeats(m));
+
+/** Offers to detect any missing beats. True once every song in the show has them. */
+async function ensureBeats(alsoDo) {
+  const missing = songsWithoutBeats();
+  if (!missing.length) { if (alsoDo) change(alsoDo); return true; }
+  const res = await askToDetect(missing);
+  if (!res) return false;
+  const all = missing.every((m) => res.results.has(m.id));
+  saveBeats(res.results, all ? alsoDo : null);
+  return all;
+}
+
+async function detectSong(m) {
+  const again = hasBeats(m);
+  if (again && !(await confirmBox("Detect the beat again?", `The beat of "${m.name}" has already been detected.`, "Detect again"))) return;
+  const run = runDetection([m], {
+    force: again,
+    onUpdate: (j) => {
+      const row = document.querySelector(`.music-beat[data-media="${m.id}"]`);
+      if (!row) return;
+      const pct = `${Math.round(overallProgress(j) * 100)}%`;
+      row.querySelector(".bar-fill").style.width = pct;
+      row.querySelector(".beat-pct").textContent = pct;
+    },
+  });
+  emit("beats");
+  const res = await run;
+  if (!res) return;
+  saveBeats(res.results);
+  emit("beats");
+  reportErrors([m], res.errors);
+}
+
+function beatRow(m) {
+  const job = detecting();
+  const row = (...children) => h("div", { class: "music-beat", "data-media": m.id }, h("span", { class: "muted" }, "Beat"), ...children);
+  if (job?.songs.some((s) => s.id === m.id)) {
+    const pct = `${Math.round((job.p.get(m.id) || 0) * 100)}%`;
+    return row(
+      h("div", { class: "bar" }, h("div", { class: "bar-fill", style: { width: pct } })),
+      h("span", { class: "beat-pct muted" }, pct),
+      h("button", { class: "btn small", onclick: () => { cancelDetection(); emit("beats"); } }, "Cancel"));
+  }
+  let text = "Unknown";
+  if (hasBeats(m)) {
+    const t = tempoOf(m.beats);
+    text = !t ? "No steady beat" : t.max - t.min > t.bpm * 0.08 ? `≈ ${t.min}–${t.max} BPM` : `${t.bpm} BPM`;
+  }
+  return row(
+    h("span", { class: "beat-value" }, text),
+    h("button", { class: "btn small", disabled: !!job, title: "Find the beats in this song, so slides can change on them", onclick: () => detectSong(m) }, "Detect"));
+}
+
+async function fitToMusic() {
+  const align = app.project.settings.alignToBeat;
+  if (align && !(await ensureBeats())) return;
+  const total = musicSchedule(app.project, app.mediaById).total;
+  let ok = false, beat = null;
+  change((p) => {
+    restoreLengths(p); // start from the lengths before any earlier alignment
+    const before = lengthsOf(p);
+    ok = fitShowTo(p, total);
+    if (ok && align) beat = beatAlign(p, app.mediaById, before);
+  });
+  const onBeat = beat ? ` ${beat.onBeat} of ${beat.changes} slide changes are on the beat.` : "";
+  toast(ok ? `Photo slide timings adjusted so the show runs ${fmtTime(total)}.${onBeat}` : "Couldn't fit — try removing some videos", ok ? "ok" : "warn");
 }
 
 export function renderMusicPanel(body) {
@@ -69,6 +149,7 @@ export function renderMusicPanel(body) {
           change(() => { t.delay = Math.max(0, Math.round((at - (it ? it.base : 0)) * 10) / 10); });
           toast(`Song ${i + 1} now starts with slide ${idx + 1} (${fmtTime(at)})`, "ok");
         } }, "⇤")),
+      beatRow(m),
       t.delay > 0 ? h("div", { class: "muted small" }, i === 0 ? `Silent for the first ${t.delay}s of the show (videos' own sound still plays).` : `${t.delay}s gap after the previous song.`,
         " ", h("a", { href: "#", onclick: (e) => { e.preventDefault(); change(() => { t.delay = 0; }); } }, "Remove")) : null,
       slider({ label: "Volume", min: 0, max: 1.5, step: 0.05, value: t.volume, fmt: (v) => `${Math.round(v * 100)}%`,
@@ -91,11 +172,15 @@ export function renderMusicPanel(body) {
       h("div", { class: "kv" }, h("span", {}, "Music ends at"), h("b", {}, fmtTime(sched.total))),
       h("div", { class: "kv" }, h("span", {}, "Show length"), h("b", {}, fmtTime(showLen))),
       status,
-      h("button", { class: "btn", disabled: !p.music.length || !p.slides.length, onclick: () => {
-        let ok = false;
-        change((p) => { ok = fitShowTo(p, sched.total); });
-        toast(ok ? `Photo slide timings adjusted so the show runs ${fmtTime(sched.total)}` : "Couldn't fit — try removing some videos", ok ? "ok" : "warn");
-      } }, "⇔ Fit show to music")),
+      h("button", { class: "btn", disabled: !p.music.length || !p.slides.length, onclick: fitToMusic }, "⇔ Fit show to music"),
+      h("label", { class: "row check", title: "Fit show to music also moves every slide change onto a beat of the song" },
+        h("input", { type: "checkbox", checked: s.alignToBeat, disabled: !p.music.length, onchange: async (e) => {
+          const box = e.target, on = box.checked;
+          const set = (p) => { p.settings.alignToBeat = on; };
+          if (!on) change(set);
+          else if (!(await ensureBeats(set))) box.checked = false;
+        } }),
+        "Align to the beat")),
     h("h3", { class: "section" }, "Sound settings"),
     h("div", { class: "props-group" },
       slider({ label: "Music volume", min: 0, max: 1.5, step: 0.05, value: s.musicVolume, fmt: (v) => `${Math.round(v * 100)}%`, oninput: (v) => { beginGesture(); s.musicVolume = v; gestureUpdate(); }, onchange: endGesture }),

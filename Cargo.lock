@@ -4159,6 +4159,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "storypix-engine",
  "tauri",
  "tauri-build",

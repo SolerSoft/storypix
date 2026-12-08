@@ -304,6 +304,11 @@ h3.step span { background: var(--accent); color: var(--accent-ink); width: 22px;
 .trim-fields .row { gap: 6px; }
 .music-grid { display: grid; grid-template-columns: 1fr auto 28px; gap: 4px 6px; align-items: center; margin: 8px 0 2px; font-size: 12px; }
 .music-card a { color: var(--accent); }
+.music-beat { display: flex; gap: 6px; align-items: center; min-height: 26px; margin: 4px 0 2px; font-size: 12px; }
+.music-beat .beat-value { flex: 1; text-align: right; }
+.music-beat .bar { flex: 1; margin: 0; }
+.music-summary label.check { margin-top: 8px; font-size: 12px; }
+.ab-beat { width: calc(100% - 22px); margin: 0 0 0 22px; }
 .trim-fields .kv { gap: 6px; }
 /* ---------- zoom to a spot */
 .zs-main { display: flex; gap: 16px; align-items: flex-start; }

@@ -71,6 +71,7 @@ jobs:
           Copy-Item src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe portable/StoryPix/ffmpeg.exe
           Copy-Item src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe portable/StoryPix/ffprobe.exe
           Copy-Item FFMPEG-LICENSE.txt, THIRD-PARTY-NOTICES.md, LICENSE portable/StoryPix/
+          Copy-Item src-tauri/models portable/StoryPix/models -Recurse
           Compress-Archive -Path portable/StoryPix -DestinationPath dist/StoryPix-portable.zip
           $inst = Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1
           Copy-Item $inst.FullName dist/StoryPix-Setup.exe
@@ -95,6 +96,7 @@ jobs:
           Copy-Item src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe "$L/ffmpeg.exe"
           Copy-Item src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe "$L/ffprobe.exe"
           Copy-Item FFMPEG-LICENSE.txt, THIRD-PARTY-NOTICES.md, LICENSE $L
+          Copy-Item src-tauri/models "$L/models" -Recurse
           Copy-Item packaging/msix/Assets/* "$L/Assets"
           (Get-Content packaging/msix/AppxManifest.template.xml -Raw).Replace("__VERSION__", $ver) | Set-Content "$L/AppxManifest.xml" -Encoding utf8
           $bin = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
@@ -129,6 +131,9 @@ jobs:
           if (-not $pkg) { throw "package did not install" }
           Write-Host "Installed $($pkg.PackageFullName)"
           if (-not (Test-Path (Join-Path $pkg.InstallLocation "ffmpeg.exe"))) { throw "ffmpeg.exe missing from package" }
+          foreach ($m in "beat_this_small.onnx", "mel_spectrogram.onnx") {
+            if (-not (Test-Path (Join-Path $pkg.InstallLocation "models/$m"))) { throw "$m missing from package" }
+          }
           # (Store apps' files can only be run by the app itself, so ffmpeg isn't run directly here.)
           Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!StoryPix"
           Start-Sleep -Seconds 20
@@ -245,6 +250,9 @@ jobs:
           for b in "$APP"/Contents/MacOS/*; do lipo -info "$b"; done
           codesign --verify --deep --verbose=2 "$APP"
           "$APP/Contents/MacOS/ffmpeg" -hide_banner -version | head -1
+          for m in beat_this_small.onnx mel_spectrogram.onnx; do
+            test -f "$APP/Contents/Resources/models/$m" || { echo "$m missing from the app"; exit 1; }
+          done
           BIN=$(ls "$APP"/Contents/MacOS/ | grep -v -E '^(ffmpeg|ffprobe)$' | head -1)
           "$APP/Contents/MacOS/$BIN" & PID=$!
           sleep 20

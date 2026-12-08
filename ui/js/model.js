@@ -143,7 +143,7 @@ export function defaultProject() {
   return {
     version: 1, name: "Untitled show",
     settings: {
-      width: 1920, height: 1080, fps: 30, endFade: 1.5, duckLevel: 0.25, autoDuck: true, musicCrossfade: 2,
+      width: 1920, height: 1080, fps: 30, endFade: 1.5, duckLevel: 0.25, autoDuck: true, musicCrossfade: 2, alignToBeat: false,
       musicVolume: 0.9, musicFadeOut: 3, defaultDuration: 5, defaultTransition: "crossfade", defaultTransitionDuration: 1,
     },
     media: [], slides: [], music: [],

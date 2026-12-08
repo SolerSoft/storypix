@@ -35,7 +35,8 @@ export function modal({ title, body, buttons = [{ label: "OK", value: true, prim
       resolve(v);
     };
     const key = (e) => {
-      if (e.key === "Escape" && closable) { e.stopPropagation(); close(null); }
+      // only the topmost dialog: a question asked over a wizard mustn't close both
+      if (e.key === "Escape" && closable && back === root.lastElementChild) { e.stopPropagation(); close(null); }
     };
     const foot = h("div", { class: "modal-foot" },
       buttons.map((b) => h("button", { class: `btn ${b.primary ? "primary" : ""} ${b.danger ? "danger" : ""}`, onclick: async () => {

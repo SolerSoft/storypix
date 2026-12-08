@@ -66,7 +66,9 @@
     "resources": {
       "../LICENSE": "LICENSE.txt",
       "../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
-      "../FFMPEG-LICENSE.txt": "FFMPEG-LICENSE.txt"
+      "../FFMPEG-LICENSE.txt": "FFMPEG-LICENSE.txt",
+      "models/beat_this_small.onnx": "models/beat_this_small.onnx",
+      "models/mel_spectrogram.onnx": "models/mel_spectrogram.onnx"
     },
     "copyright": "Copyright (c) 2026 Michael Taylor. MIT License.",
     "shortDescription": "Photo & video slideshow maker",

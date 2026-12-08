@@ -1,5 +1,6 @@
 target/
 src-tauri/gen/
+src-tauri/models/
 src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
 node_modules/

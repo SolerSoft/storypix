@@ -40,6 +40,8 @@ export const api = {
   saveOverlay: (name, b64) => invoke("save_overlay", { name, b64 }),
   startExport: (req) => invoke("start_export", { req }),
   cancelExport: () => invoke("cancel_export"),
+  detectBeats: (job, songs, force = false) => invoke("detect_beats", { job, songs, force }),
+  cancelBeats: (job) => invoke("cancel_beats", { job }),
   reveal: (path) => invoke("reveal", { path }),
   openPath: (path) => invoke("open_path", { path }),
   cacheInfo: () => invoke("cache_info"),
