@@ -35,7 +35,8 @@ function steadyRuns(beats, main) {
  * The detected beats made usable: detected beats that keep the song's pulse stay, holes
  * (quiet intros, erratic or double-time passages) are filled at the pulse of the steady
  * stretches around them, and bars are made regular.
- * Returns { beats: [{ t, down, filled }], dropped: [t] }.
+ * `down` is the first beat of a bar, `mid` the beat halfway through one.
+ * Returns { beats: [{ t, down, mid, filled }], dropped: [t] }.
  */
 export function cleanBeats(info) {
   const raw = info?.beats || [];
@@ -109,7 +110,8 @@ function regularBars(grid, downConf) {
       // only move the bar line on clear evidence (a short bar in the song)
       if (votes[best] > 0 && (phase === null || votes[best] > votes[phase] * 1.5)) phase = best;
     }
-    return { ...b, down: i % bar === phase };
+    const mid = phase !== null && bar % 2 === 0 && i % bar === (phase + bar / 2) % bar;
+    return { ...b, down: i % bar === phase, mid };
   });
 }
 
@@ -123,7 +125,7 @@ export function tempoOf(info) {
 }
 
 // ---------- beats in show time
-/** Every beat of the soundtrack as the show plays it: [{ t, down, filled }]. */
+/** Every beat of the soundtrack as the show plays it: [{ t, down, mid, filled }]. */
 export function beatClock(project, mediaById) {
   const items = musicSchedule(project, mediaById).items;
   // where two songs crossfade, the first one's beat leads until halfway
@@ -155,9 +157,10 @@ const minDuration = (ideal, trIn, trOut) => Math.max(ideal * 0.6, Math.min(trIn 
 
 /** The beat to use for a change that would ideally happen at `aim` on a slide `len` long. */
 function pickBeat(clock, aim, len, earliest, latest) {
-  // bars first, then any beat; filled-in beats only where nothing was heard
-  for (const [filled, down, reach] of [[false, true, 0.25], [false, false, 0.4], [true, true, 0.25], [true, false, 0.4]]) {
-    const fits = clock.filter((b) => b.filled === filled && (b.down || !down) && Math.abs(b.t - aim) <= len * reach && b.t >= earliest && b.t <= latest);
+  // The start or middle of a bar first, then any beat. Bar starts alone are too far apart: neighbouring
+  // slides would get one bar or two. Filled-in beats only where nothing was heard.
+  for (const [filled, strong, reach] of [[false, true, 0.25], [false, false, 0.4], [true, true, 0.25], [true, false, 0.4]]) {
+    const fits = clock.filter((b) => b.filled === filled && (b.down || b.mid || !strong) && Math.abs(b.t - aim) <= len * reach && b.t >= earliest && b.t <= latest);
     if (fits.length) return nearest(fits, aim, (b) => b.t).t;
   }
   return null;
