@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::Pixmap;
@@ -262,7 +263,7 @@ struct VideoJob<'a> {
 /// Render every frame into one ffmpeg run. On failure also returns how many frames the
 /// encoder had accepted.
 fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, progress: &impl Fn(Progress)) -> Result<(), (anyhow::Error, u64)> {
-    let &VideoJob { req, project, tl, wav, out_path, w, h, fps, frames } = job;
+    let &VideoJob { req, wav, out_path, w, h, fps, .. } = job;
     let mut enc = ffmpeg()
         .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-protocol_whitelist", "pipe,fd", "-i", "-"])
         .args(["-protocol_whitelist", "file,pipe,fd", "-i"])
@@ -277,7 +278,7 @@ fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, prog
         .spawn()
         .context("Could not start ffmpeg, the video engine that comes with StoryPix. Try reinstalling StoryPix.")
         .map_err(|e| (e, 0))?;
-    let mut stdin = enc.stdin.take().unwrap();
+    let stdin = enc.stdin.take().unwrap();
     let mut stderr = enc.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
         let mut s = String::new();
@@ -285,36 +286,99 @@ fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, prog
         s
     });
 
-    let mut assets: HashMap<usize, Arc<SlideAssets>> = HashMap::new();
-    let mut readers: HashMap<(usize, usize), VideoReader> = HashMap::new();
-    let started = Instant::now();
-    let batch = fps as u64;
-    let mut f0 = 0u64;
-    let result: Result<()> = (|| {
+    // Rendering and encoding overlap: finished frames queue up for a thread that feeds ffmpeg.
+    // Chunk and queue are sized to keep 4K memory use modest (about 33 MB per frame).
+    let chunk = rayon::current_num_threads().clamp(4, 12);
+    let written = AtomicU64::new(0);
+    let result: Result<()> = std::thread::scope(|scope| {
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Pixmap>(chunk);
+        let written = &written;
+        let writer = scope.spawn(move || write_frames(stdin, frame_rx, cancel, written));
+        let rendered = render_frames(job, chunk as u64, frame_tx, written, cancel, progress);
+        if rendered.is_err() {
+            // also releases the writer if it is waiting on ffmpeg
+            let _ = enc.kill();
+        }
+        let wrote = writer.join().unwrap_or_else(|_| Err(anyhow!("Encoder stopped")));
+        rendered.and(wrote)
+    });
+    let done = written.load(Ordering::Relaxed);
+    if result.is_err() {
+        let _ = enc.kill();
+    }
+    let status = enc.wait().map_err(|e| (e.into(), done))?;
+    let errtext = err_thread.join().unwrap_or_default();
+    result.map_err(|e| (e, done))?;
+    if !status.success() {
+        return Err((anyhow!("ffmpeg failed: {}", errtext.lines().rev().take(5).collect::<Vec<_>>().join(" | ")), done));
+    }
+    Ok(())
+}
+
+/// Feed frames to ffmpeg in order; closing its input afterwards ends the video.
+fn write_frames(mut stdin: ChildStdin, frames: mpsc::Receiver<Pixmap>, cancel: &AtomicBool, written: &AtomicU64) -> Result<()> {
+    for frame in frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("Export cancelled"));
+        }
+        stdin.write_all(frame.data()).map_err(|e| anyhow!("Encoder stopped: {e}"))?;
+        written.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Render all frames, `chunk` at a time, and send them on in order. Stops quietly if the
+/// receiving end has gone (the writer reports why).
+fn render_frames(
+    job: &VideoJob,
+    chunk: u64,
+    out: SyncSender<Pixmap>,
+    written: &AtomicU64,
+    cancel: &AtomicBool,
+    progress: &impl Fn(Progress),
+) -> Result<()> {
+    let &VideoJob { req, project, tl, w, h, fps, frames, .. } = job;
+    std::thread::scope(|scope| {
+        // Slide pictures are loaded ahead of time on their own thread, in show order.
+        let (want_tx, want_rx) = mpsc::channel::<usize>();
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, SlideAssets)>();
+        scope.spawn(move || {
+            for i in want_rx {
+                let s = &project.slides[i];
+                let loaded = load_slide_assets(project, s, req.overlays.get(&s.id), w, h);
+                if ready_tx.send((i, loaded)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut next_load = 0usize;
+        let mut assets: HashMap<usize, Arc<SlideAssets>> = HashMap::new();
+        let mut readers: HashMap<(usize, usize), VideoReader> = HashMap::new();
+        let started = Instant::now();
+        let mut f0 = 0u64;
         while f0 < frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("Export cancelled"));
             }
-            let f1 = (f0 + batch).min(frames);
+            let f1 = (f0 + chunk).min(frames);
             let specs: Vec<FrameSpec> = (f0..f1)
                 .map(|f| timeline::frame_at(project, tl, f as f64 / fps as f64).unwrap())
                 .collect();
-            // slides needed in this batch
+            // slides needed in this chunk
             let mut needed: Vec<usize> = specs.iter().flat_map(|s| [Some(s.b), s.a.map(|a| a.0)]).flatten().collect();
             needed.sort();
             needed.dedup();
             let min_needed = needed[0];
             assets.retain(|k, _| *k >= min_needed);
             readers.retain(|k, _| k.0 >= min_needed);
-            let missing: Vec<usize> = needed.iter().copied().filter(|i| !assets.contains_key(i)).collect();
-            let loaded: Vec<(usize, SlideAssets)> = missing
-                .par_iter()
-                .map(|&i| {
-                    let s = &project.slides[i];
-                    (i, load_slide_assets(project, s, req.overlays.get(&s.id), w, h))
-                })
-                .collect();
-            for (i, a) in loaded {
+            // ask for these slides and the two after them, then wait only for these
+            let ahead = (needed[needed.len() - 1] + 2).min(project.slides.len() - 1);
+            while next_load <= ahead {
+                let _ = want_tx.send(next_load);
+                next_load += 1;
+            }
+            while needed.iter().any(|i| !assets.contains_key(i)) {
+                let (i, a) = ready_rx.recv().map_err(|_| anyhow!("Could not load the pictures for a slide."))?;
                 assets.insert(i, Arc::new(a));
             }
             // video frames, sequential per reader
@@ -374,27 +438,18 @@ fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, prog
                     frame
                 })
                 .collect();
-            for pm in rendered {
-                stdin.write_all(pm.data()).map_err(|e| anyhow!("Encoder stopped: {e}"))?;
+            for frame in rendered {
+                if out.send(frame).is_err() {
+                    return Ok(());
+                }
             }
             f0 = f1;
+            let done = written.load(Ordering::Relaxed);
             let el = started.elapsed().as_secs_f64();
-            let frac = f0 as f64 / frames as f64;
+            let frac = done as f64 / frames as f64;
             let eta = if frac > 0.0 { el / frac * (1.0 - frac) } else { 0.0 };
-            progress(Progress { phase: "Rendering video".into(), frac: 0.03 + 0.96 * frac, frame: f0, frames, eta });
+            progress(Progress { phase: "Rendering video".into(), frac: 0.03 + 0.96 * frac, frame: done, frames, eta });
         }
         Ok(())
-    })();
-    readers.clear();
-    drop(stdin);
-    if result.is_err() {
-        let _ = enc.kill();
-    }
-    let status = enc.wait().map_err(|e| (e.into(), f0))?;
-    let errtext = err_thread.join().unwrap_or_default();
-    result.map_err(|e| (e, f0))?;
-    if !status.success() {
-        return Err((anyhow!("ffmpeg failed: {}", errtext.lines().rev().take(5).collect::<Vec<_>>().join(" | ")), f0));
-    }
-    Ok(())
+    })
 }
