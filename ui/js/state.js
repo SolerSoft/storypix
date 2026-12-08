@@ -145,10 +145,15 @@ export function slideDefaults() {
 export async function addMediaItems(items) {
   const byPath = new Map(app.project.media.map((m) => [m.path, m]));
   netHosts.trust(items.map((it) => hostOf(it.path))); // the user picked these files themselves
-  const added = [], all = [];
+  const added = [], all = [], updates = [];
   for (const it of items) {
     const ex = byPath.get(it.path);
-    if (ex) { all.push(ex); continue; }
+    if (ex) {
+      if (it.date && it.date !== ex.date) updates.push([ex, { date: it.date }]);
+      if (it.beats && !ex.beats) updates.push([ex, { beats: it.beats }]);
+      all.push(ex);
+      continue;
+    }
     const m = { ...it, id: uid("m") };
     byPath.set(m.path, m);
     added.push(m);
@@ -158,6 +163,7 @@ export async function addMediaItems(items) {
     change((p) => p.media.push(...added), { undo: false });
     api.requestProxies(added).catch(() => {});
   }
+  if (updates.length) change(() => { for (const [m, found] of updates) Object.assign(m, found); }, { undo: false });
   return all;
 }
 export function mediaUsage() {

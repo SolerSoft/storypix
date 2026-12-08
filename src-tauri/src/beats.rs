@@ -58,18 +58,29 @@ fn cached(file: &Path) -> Option<BeatInfo> {
     (info.engine == ENGINE_ID).then_some(info)
 }
 
+fn cache_file(cache: &Path, song: &Path) -> PathBuf {
+    cache.join(format!("{}_beats.json", media::cache_key(song)))
+}
+
+/// The result of an earlier detection of this song, if there is one. Never analyses.
+pub fn earlier(cache: &Path, song: &Path) -> Option<BeatInfo> {
+    let file = cache_file(cache, song);
+    let info = cached(&file)?;
+    media::touch(&file);
+    Some(info)
+}
+
 fn detect_one(app: &AppHandle, state: &Beats, cache: &Path, path: &str, force: bool, progress: Progress) -> Result<BeatInfo, String> {
     let path = Path::new(path);
     if !media::is_local_media_path(&path.to_string_lossy()) || !path.is_file() {
         return Err("The song file could not be found".into());
     }
-    let file = cache.join(format!("{}_beats.json", media::cache_key(path)));
     if !force {
-        if let Some(info) = cached(&file) {
-            media::touch(&file);
+        if let Some(info) = earlier(cache, path) {
             return Ok(info);
         }
     }
+    let file = cache_file(cache, path);
     let mut slot = state.detector.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         *slot = Some(Detector::load(&models_dir(app)?).map_err(|e| e.to_string())?);
