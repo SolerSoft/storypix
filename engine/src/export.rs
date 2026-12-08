@@ -16,6 +16,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Instant;
 use tiny_skia::Pixmap;
 
@@ -65,18 +66,21 @@ pub struct Progress {
     pub eta: f64,
 }
 
+/// Frames of one clip, decoded by ffmpeg and read on their own thread so a few are
+/// always waiting.
 struct VideoReader {
     child: Child,
-    out: ChildStdout,
-    w: u32,
-    h: u32,
+    frames: Option<mpsc::Receiver<Pixmap>>,
+    thread: Option<JoinHandle<()>>,
     idx: i64,
     last: Option<Arc<Pixmap>>,
-    ended: bool,
 }
 
+/// Frames read ahead per clip (about 33 MB each at 4K).
+const CLIP_QUEUE: usize = 4;
+
 impl VideoReader {
-    fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32) -> Result<Self> {
+    fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32, grade: Option<[f32; 12]>) -> Result<Self> {
         let mut c = ffmpeg();
         if start > 0.0 {
             c.args(["-ss", &format!("{start:.3}")]);
@@ -95,32 +99,71 @@ impl VideoReader {
         ]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let out = child.stdout.take().unwrap();
-        Ok(Self { child, out, w, h, idx: -1, last: None, ended: false })
+        let (tx, rx) = mpsc::sync_channel(CLIP_QUEUE);
+        let thread = std::thread::spawn(move || read_clip(out, w, h, grade, tx));
+        Ok(Self { child, frames: Some(rx), thread: Some(thread), idx: -1, last: None })
     }
 
+    /// The clip's frame number `target`, or its last frame once the clip has ended.
     fn advance_to(&mut self, target: i64) -> Option<Arc<Pixmap>> {
-        while self.idx < target && !self.ended {
-            let mut buf = vec![0u8; (self.w * self.h * 4) as usize];
-            match self.out.read_exact(&mut buf) {
-                Ok(()) => {
-                    for px in buf.chunks_exact_mut(4) {
-                        px[3] = 255;
-                    }
-                    self.last = Pixmap::from_vec(buf, tiny_skia::IntSize::from_wh(self.w, self.h).unwrap()).map(Arc::new);
-                    self.idx += 1;
-                }
-                Err(_) => self.ended = true,
-            }
+        while self.idx < target {
+            let Some(Ok(frame)) = self.frames.as_ref().map(|f| f.recv()) else {
+                self.frames = None;
+                break;
+            };
+            self.last = Some(Arc::new(frame));
+            self.idx += 1;
         }
         self.last.clone()
     }
 }
 
+/// Runs until the clip ends or the reader is dropped.
+fn read_clip(mut out: ChildStdout, w: u32, h: u32, grade: Option<[f32; 12]>, frames: SyncSender<Pixmap>) {
+    let size = tiny_skia::IntSize::from_wh(w, h).unwrap();
+    loop {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        if out.read_exact(&mut buf).is_err() {
+            return;
+        }
+        for px in buf.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let Some(mut frame) = Pixmap::from_vec(buf, size) else { return };
+        if let Some(m) = &grade {
+            render::apply_grade(&mut frame, m);
+        }
+        if frames.send(frame).is_err() {
+            return;
+        }
+    }
+}
+
 impl Drop for VideoReader {
     fn drop(&mut self) {
+        // Stop ffmpeg and close the queue first, so the thread cannot be left waiting.
         let _ = self.child.kill();
+        self.frames = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
         let _ = self.child.wait();
     }
+}
+
+/// Start reading the clip in tile `ti` of slide `si` (None for photos and unusable clips).
+fn open_clip(project: &Project, si: usize, ti: usize, w: u32, h: u32, fps: u32) -> Option<VideoReader> {
+    let slide = &project.slides[si];
+    let tile = &slide.tiles[ti];
+    let m = project.media(tile.media_id.as_deref()?)?;
+    if m.kind != "video" {
+        return None;
+    }
+    let (vw, vh) = video_size(slide, ti, project, w, h)?;
+    let clip_end = tile.trim_end.unwrap_or(m.duration).min(m.duration);
+    let len = (clip_end - tile.trim_start).max(0.05).min(slide.duration + 0.5);
+    let grade = tile.grade.as_ref().and_then(crate::model::grade_matrix);
+    VideoReader::new(Path::new(&m.path), tile.trim_start, len, vw, vh, fps, grade).ok()
 }
 
 fn even(x: f64) -> u32 {
@@ -354,6 +397,7 @@ fn render_frames(
         let mut next_load = 0usize;
         let mut assets: HashMap<usize, Arc<SlideAssets>> = HashMap::new();
         let mut readers: HashMap<(usize, usize), VideoReader> = HashMap::new();
+        let mut next_clips = 0usize;
         let started = Instant::now();
         let mut f0 = 0u64;
         while f0 < frames {
@@ -381,36 +425,27 @@ fn render_frames(
                 let (i, a) = ready_rx.recv().map_err(|_| anyhow!("Could not load the pictures for a slide."))?;
                 assets.insert(i, Arc::new(a));
             }
-            // video frames, sequential per reader
+            // start clips one slide early, so ffmpeg has opened and seeked before they show
+            let clips_to = (needed[needed.len() - 1] + 1).min(project.slides.len() - 1);
+            while next_clips <= clips_to {
+                for ti in 0..project.slides[next_clips].tiles.len() {
+                    if let Some(r) = open_clip(project, next_clips, ti, w, h, fps) {
+                        readers.insert((next_clips, ti), r);
+                    }
+                }
+                next_clips += 1;
+            }
+            // video frames, in order for each clip
             let mut vframes: Vec<HashMap<usize, Vec<Option<Arc<Pixmap>>>>> = Vec::with_capacity(specs.len());
             for spec in &specs {
                 let mut map = HashMap::new();
                 for (si, lt) in [Some((spec.b, spec.b_lt)), spec.a].into_iter().flatten() {
                     let slide = &project.slides[si];
                     let mut v = vec![None; slide.tiles.len()];
-                    for (ti, tile) in slide.tiles.iter().enumerate() {
-                        let Some(m) = tile.media_id.as_deref().and_then(|id| project.media(id)) else { continue };
-                        if m.kind != "video" {
-                            continue;
-                        }
-                        if !readers.contains_key(&(si, ti)) {
-                            let Some((vw, vh)) = video_size(slide, ti, project, w, h) else { continue };
-                            let clip_end = tile.trim_end.unwrap_or(m.duration).min(m.duration);
-                            let len = (clip_end - tile.trim_start).max(0.05).min(slide.duration + 0.5);
-                            match VideoReader::new(Path::new(&m.path), tile.trim_start, len, vw, vh, fps) {
-                                Ok(r) => {
-                                    readers.insert((si, ti), r);
-                                }
-                                Err(_) => continue,
-                            }
-                        }
-                        let r = readers.get_mut(&(si, ti)).unwrap();
-                        let target = (lt * fps as f64 + 1e-6).floor().max(0.0) as i64;
-                        v[ti] = r.advance_to(target);
-                        if let (Some(f), Some(gm)) = (v[ti].as_ref(), tile.grade.as_ref().and_then(crate::model::grade_matrix)) {
-                            let mut g = (**f).clone();
-                            render::apply_grade(&mut g, &gm);
-                            v[ti] = Some(Arc::new(g));
+                    for (ti, frame) in v.iter_mut().enumerate() {
+                        if let Some(r) = readers.get_mut(&(si, ti)) {
+                            let target = (lt * fps as f64 + 1e-6).floor().max(0.0) as i64;
+                            *frame = r.advance_to(target);
                         }
                     }
                     map.insert(si, v);
