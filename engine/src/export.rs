@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tiny_skia::Pixmap;
@@ -70,37 +70,76 @@ pub struct Progress {
 /// Frames of one clip, decoded by ffmpeg and read on their own thread so a few are
 /// always waiting.
 struct VideoReader {
-    child: Child,
+    decoder: Arc<Mutex<Decoder>>,
     frames: Option<mpsc::Receiver<Pixmap>>,
     thread: Option<JoinHandle<()>>,
     idx: i64,
     last: Option<Arc<Pixmap>>,
 }
 
+/// The ffmpeg now decoding a clip, shared so that dropping the reader can stop it.
+#[derive(Default)]
+struct Decoder {
+    child: Option<Child>,
+    stopped: bool,
+}
+
+/// What to decode from a clip, and at what size.
+struct ClipSource {
+    path: PathBuf,
+    start: f64,
+    dur: f64,
+    w: u32,
+    h: u32,
+    fps: u32,
+    /// Piped as yuv420p (see `is_420`) rather than RGBA.
+    yuv: bool,
+}
+
 /// Frames read ahead per clip (about 33 MB each at 4K).
 const CLIP_QUEUE: usize = 2;
 
-impl VideoReader {
-    fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32, grade: Option<[f32; 12]>) -> Result<Self> {
-        // Ordinary video comes through the pipe as YUV, which is much smaller than RGBA.
-        let yuv = is_420(path);
-        let (convert, pix_fmt) = if yuv {
+/// Graphics-chip video decoders to try, in order, before the processor.
+const HW_DECODERS: &[&str] = if cfg!(target_os = "windows") {
+    &["cuda", "d3d11va"]
+} else if cfg!(target_os = "macos") {
+    &["videotoolbox"]
+} else {
+    &["cuda", "vaapi"]
+};
+
+impl ClipSource {
+    fn command(&self, hwaccel: Option<&str>) -> Command {
+        let (convert, pix_fmt) = if self.yuv {
             (":out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd,setsar=1,format=yuv420p", "yuv420p")
         } else {
             (":flags=bicubic,setsar=1", "rgba")
         };
         let mut c = ffmpeg();
-        if start > 0.0 {
-            c.args(["-ss", &format!("{start:.3}")]);
+        if let Some(hw) = hwaccel {
+            c.args(["-hwaccel", hw]);
         }
-        c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(path);
-        c.args(["-t", &format!("{:.3}", dur.max(0.05))]);
-        c.args(["-an", "-vf", &format!("fps={fps},scale={w}:{h}{convert}"), "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]);
-        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-        let out = child.stdout.take().unwrap();
+        if self.start > 0.0 {
+            c.args(["-ss", &format!("{:.3}", self.start)]);
+        }
+        c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(&self.path);
+        c.args(["-t", &format!("{:.3}", self.dur.max(0.05))]);
+        let filter = format!("fps={},scale={}:{}{convert}", self.fps, self.w, self.h);
+        c.args(["-an", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]);
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        c
+    }
+}
+
+impl VideoReader {
+    fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32, grade: Option<[f32; 12]>) -> Self {
+        // Ordinary video comes through the pipe as YUV, which is much smaller than RGBA.
+        let src = ClipSource { path: path.into(), start, dur, w, h, fps, yuv: is_420(path) };
+        let decoder = Arc::new(Mutex::new(Decoder::default()));
+        let shared = decoder.clone();
         let (tx, rx) = mpsc::sync_channel(CLIP_QUEUE);
-        let thread = std::thread::spawn(move || read_clip(out, w, h, yuv, grade, tx));
-        Ok(Self { child, frames: Some(rx), thread: Some(thread), idx: -1, last: None })
+        let thread = std::thread::spawn(move || read_clip(&src, grade, &shared, &tx));
+        Self { decoder, frames: Some(rx), thread: Some(thread), idx: -1, last: None }
     }
 
     /// The clip's frame number `target`, or its last frame once the clip has ended.
@@ -133,45 +172,86 @@ fn is_420(path: &Path) -> bool {
         })
 }
 
-/// Runs until the clip ends or the reader is dropped.
-fn read_clip(mut out: ChildStdout, w: u32, h: u32, yuv: bool, grade: Option<[f32; 12]>, frames: SyncSender<Pixmap>) {
-    let size = tiny_skia::IntSize::from_wh(w, h).unwrap();
-    let (w, h) = (w as usize, h as usize);
-    let mut planes = vec![0u8; if yuv { yuv::frame_len(w, h) } else { 0 }];
-    loop {
-        let mut rgba = vec![0u8; w * h * 4];
-        if yuv {
-            if out.read_exact(&mut planes).is_err() {
+/// Runs until the clip ends or the reader is dropped. A graphics chip that cannot decode
+/// the clip, or gives up part way, hands over to the next decoder from the same frame.
+fn read_clip(src: &ClipSource, grade: Option<[f32; 12]>, decoder: &Mutex<Decoder>, frames: &SyncSender<Pixmap>) {
+    // Clips on the RGBA path are unusual formats: leave those to the processor.
+    let hardware = if src.yuv { HW_DECODERS } else { &[] };
+    let mut sent = 0;
+    for hwaccel in hardware.iter().map(|h| Some(*h)).chain([None]) {
+        let out = {
+            let mut d = decoder.lock().unwrap();
+            if d.stopped {
                 return;
             }
-            yuv::to_rgba(&planes, w, h, &mut rgba);
-        } else {
-            if out.read_exact(&mut rgba).is_err() {
-                return;
-            }
-            for px in rgba.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
+            let Ok(mut child) = src.command(hwaccel).spawn() else { return };
+            let out = child.stdout.take().unwrap();
+            d.child = Some(child);
+            out
+        };
+        if !pass_frames(out, src, grade, &mut sent, frames) {
+            return;
         }
-        let Some(mut frame) = Pixmap::from_vec(rgba, size) else { return };
-        if let Some(m) = &grade {
-            render::apply_grade(&mut frame, m);
-        }
-        if frames.send(frame).is_err() {
+        let child = decoder.lock().unwrap().child.take();
+        let finished = child.is_some_and(|mut c| c.wait().is_ok_and(|s| s.success()));
+        if finished && sent > 0 {
             return;
         }
     }
 }
 
+/// Convert and queue one ffmpeg's frames, skipping the `sent` already queued by an earlier
+/// one. False once nobody wants any more.
+fn pass_frames(mut out: ChildStdout, src: &ClipSource, grade: Option<[f32; 12]>, sent: &mut u64, frames: &SyncSender<Pixmap>) -> bool {
+    let Some(size) = tiny_skia::IntSize::from_wh(src.w, src.h) else { return false };
+    let (w, h) = (src.w as usize, src.h as usize);
+    let mut raw = vec![0u8; if src.yuv { yuv::frame_len(w, h) } else { w * h * 4 }];
+    let mut n = 0;
+    while out.read_exact(&mut raw).is_ok() {
+        n += 1;
+        if n <= *sent {
+            continue;
+        }
+        let rgba = if src.yuv {
+            let mut rgba = vec![0u8; w * h * 4];
+            yuv::to_rgba(&raw, w, h, &mut rgba);
+            rgba
+        } else {
+            let mut rgba = raw.clone();
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            rgba
+        };
+        let Some(mut frame) = Pixmap::from_vec(rgba, size) else { return false };
+        if let Some(m) = &grade {
+            render::apply_grade(&mut frame, m);
+        }
+        if frames.send(frame).is_err() {
+            return false;
+        }
+        *sent += 1;
+    }
+    true
+}
+
 impl Drop for VideoReader {
     fn drop(&mut self) {
         // Stop ffmpeg and close the queue first, so the thread cannot be left waiting.
-        let _ = self.child.kill();
+        {
+            let mut d = self.decoder.lock().unwrap();
+            d.stopped = true;
+            if let Some(c) = &mut d.child {
+                let _ = c.kill();
+            }
+        }
         self.frames = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = self.child.wait();
+        if let Some(mut c) = self.decoder.lock().unwrap().child.take() {
+            let _ = c.wait();
+        }
     }
 }
 
@@ -187,7 +267,7 @@ fn open_clip(project: &Project, si: usize, ti: usize, w: u32, h: u32, fps: u32) 
     let clip_end = tile.trim_end.unwrap_or(m.duration).min(m.duration);
     let len = (clip_end - tile.trim_start).max(0.05).min(slide.duration + 0.5);
     let grade = tile.grade.as_ref().and_then(crate::model::grade_matrix);
-    VideoReader::new(Path::new(&m.path), tile.trim_start, len, vw, vh, fps, grade).ok()
+    Some(VideoReader::new(Path::new(&m.path), tile.trim_start, len, vw, vh, fps, grade))
 }
 
 fn even(x: f64) -> u32 {
