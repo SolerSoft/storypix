@@ -77,7 +77,9 @@ pub fn choose(encoder: &str, w: u32, h: u32, fps: u32) -> Option<HwEncoder> {
 /// ffmpeg output settings for the video stream (H.264 High, yuv420p, so it plays anywhere).
 /// `crf` and `preset` are the x264 values of the quality tier; hardware settings follow from `crf`.
 pub fn codec_args(hw: Option<HwEncoder>, crf: u32, preset: &str, w: u32, h: u32, fps: u32) -> Vec<String> {
-    let gop = (fps * 2).to_string();
+    // Key frames every 2 s on the Mac (as before) and every 8 s elsewhere: a key frame stores
+    // the whole picture again, which wastes space on photos that barely move.
+    let gop = (fps * if hw == Some(HwEncoder::VideoToolbox) { 2 } else { 8 }).to_string();
     let args: Vec<&str> = match hw {
         Some(HwEncoder::VideoToolbox) => {
             // Bitrate scaled from ~12 Mbit/s for 1080p30 at "High"; lower CRF = higher quality = more bits.
@@ -102,11 +104,12 @@ pub fn codec_args(hw: Option<HwEncoder>, crf: u32, preset: &str, w: u32, h: u32,
             .to_vec();
         }
         Some(HwEncoder::Nvenc) => {
-            // Constant quality: Good / High / Best. -cq matched to x264 with VMAF.
+            // Constant quality: Good / High / Best. -cq matched to x264 with VMAF. Spatial AQ
+            // is kept weak: at its default it starves busy moving detail (rain, leaves).
             let (p, cq) = match crf {
-                0..=16 => ("p6", "19"),
-                17..=19 => ("p5", "21"),
-                _ => ("p4", "24"),
+                0..=16 => ("p5", "20"),
+                17..=19 => ("p5", "22"),
+                _ => ("p4", "25"),
             };
             vec![
                 "-c:v", "h264_nvenc",
@@ -116,6 +119,7 @@ pub fn codec_args(hw: Option<HwEncoder>, crf: u32, preset: &str, w: u32, h: u32,
                 "-cq", cq,
                 "-b:v", "0",
                 "-spatial-aq", "1",
+                "-aq-strength", "4",
                 "-bf", "3",
                 "-profile:v", "high",
                 "-g", &gop,
