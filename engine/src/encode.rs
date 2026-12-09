@@ -104,13 +104,17 @@ pub fn codec_args(hw: Option<HwEncoder>, crf: u32, preset: &str, w: u32, h: u32,
             .to_vec();
         }
         Some(HwEncoder::Nvenc) => {
-            // Constant quality: Good / High / Best. -cq matched to x264 with VMAF. Spatial AQ
-            // is kept weak: at its default it starves busy moving detail (rain, leaves).
+            // Constant quality: Good / High / Best. -cq matched to x264 with VMAF. Above 1080p,
+            // spatial AQ is kept weak: at its default it starves busy moving detail (rain, leaves).
+            // At High and Best up to 1080p, B-frames are off because they smooth away skin texture; -cq is then
+            // two steps higher to keep the same file size.
+            let small = w * h <= 1920 * 1080 && crf <= 19;
             let (p, cq) = match crf {
-                0..=16 => ("p5", "20"),
-                17..=19 => ("p5", "22"),
+                0..=16 => ("p5", if small { "22" } else { "20" }),
+                17..=19 => ("p5", if small { "24" } else { "22" }),
                 _ => ("p4", "25"),
             };
+            let (aq, bf) = if small { ("8", "0") } else { ("4", "3") };
             vec![
                 "-c:v", "h264_nvenc",
                 "-preset", p,
@@ -119,8 +123,8 @@ pub fn codec_args(hw: Option<HwEncoder>, crf: u32, preset: &str, w: u32, h: u32,
                 "-cq", cq,
                 "-b:v", "0",
                 "-spatial-aq", "1",
-                "-aq-strength", "4",
-                "-bf", "3",
+                "-aq-strength", aq,
+                "-bf", bf,
                 "-profile:v", "high",
                 "-g", &gop,
                 "-pix_fmt", "yuv420p",
