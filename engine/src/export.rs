@@ -36,8 +36,9 @@ pub struct ExportRequest {
     pub preset: String,
     /// The user has agreed to use files on network shares (\\\\server\\share).
     pub allow_network: bool,
-    /// "x264" (processor, best quality per MB), or "hardware" / "auto" (the Mac's video
-    /// hardware or an NVIDIA, AMD or Intel graphics chip when it works, much faster; otherwise x264).
+    /// "x264" (processor only, best quality per MB), or "hardware" / "auto" (the Mac's video
+    /// hardware or an NVIDIA, AMD or Intel graphics chip when it works, much faster; otherwise
+    /// the processor).
     pub encoder: String,
 }
 impl Default for ExportRequest {
@@ -94,6 +95,8 @@ struct ClipSource {
     fps: u32,
     /// Piped as yuv420p (see `is_420`) rather than RGBA.
     yuv: bool,
+    /// The export may use the graphics hardware.
+    hardware: bool,
 }
 
 /// Frames read ahead per clip (about 33 MB each at 4K).
@@ -132,9 +135,7 @@ impl ClipSource {
 }
 
 impl VideoReader {
-    fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32, grade: Option<[f32; 12]>) -> Self {
-        // Ordinary video comes through the pipe as YUV, which is much smaller than RGBA.
-        let src = ClipSource { path: path.into(), start, dur, w, h, fps, yuv: is_420(path) };
+    fn new(src: ClipSource, grade: Option<[f32; 12]>) -> Self {
         let decoder = Arc::new(Mutex::new(Decoder::default()));
         let shared = decoder.clone();
         let (tx, rx) = mpsc::sync_channel(CLIP_QUEUE);
@@ -176,7 +177,7 @@ fn is_420(path: &Path) -> bool {
 /// the clip, or gives up part way, hands over to the next decoder from the same frame.
 fn read_clip(src: &ClipSource, grade: Option<[f32; 12]>, decoder: &Mutex<Decoder>, frames: &SyncSender<Pixmap>) {
     // Clips on the RGBA path are unusual formats: leave those to the processor.
-    let hardware = if src.yuv { HW_DECODERS } else { &[] };
+    let hardware = if src.hardware && src.yuv { HW_DECODERS } else { &[] };
     let mut sent = 0;
     for hwaccel in hardware.iter().map(|h| Some(*h)).chain([None]) {
         let out = {
@@ -256,7 +257,7 @@ impl Drop for VideoReader {
 }
 
 /// Start reading the clip in tile `ti` of slide `si` (None for photos and unusable clips).
-fn open_clip(project: &Project, si: usize, ti: usize, w: u32, h: u32, fps: u32) -> Option<VideoReader> {
+fn open_clip(project: &Project, si: usize, ti: usize, w: u32, h: u32, fps: u32, hardware: bool) -> Option<VideoReader> {
     let slide = &project.slides[si];
     let tile = &slide.tiles[ti];
     let m = project.media(tile.media_id.as_deref()?)?;
@@ -267,7 +268,10 @@ fn open_clip(project: &Project, si: usize, ti: usize, w: u32, h: u32, fps: u32) 
     let clip_end = tile.trim_end.unwrap_or(m.duration).min(m.duration);
     let len = (clip_end - tile.trim_start).max(0.05).min(slide.duration + 0.5);
     let grade = tile.grade.as_ref().and_then(crate::model::grade_matrix);
-    Some(VideoReader::new(Path::new(&m.path), tile.trim_start, len, vw, vh, fps, grade))
+    // Ordinary video comes through the pipe as YUV, which is much smaller than RGBA.
+    let path = PathBuf::from(&m.path);
+    let yuv = is_420(&path);
+    Some(VideoReader::new(ClipSource { path, start: tile.trim_start, dur: len, w: vw, h: vh, fps, yuv, hardware }, grade))
 }
 
 fn even(x: f64) -> u32 {
@@ -533,7 +537,7 @@ fn render_frames(
             let clips_to = (needed[needed.len() - 1] + 1).min(project.slides.len() - 1);
             while next_clips <= clips_to {
                 for ti in 0..project.slides[next_clips].tiles.len() {
-                    if let Some(r) = open_clip(project, next_clips, ti, w, h, fps) {
+                    if let Some(r) = open_clip(project, next_clips, ti, w, h, fps, job.req.encoder != "x264") {
                         readers.insert((next_clips, ti), r);
                     }
                 }

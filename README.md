@@ -116,6 +116,8 @@ Save with Ctrl+S to keep a `.storypix` file.
   (and you can lower music manually per slide)
 - Auto Build with folder ordering, burst-duplicate skipping and pacing advice
 - Undo / redo, autosave & crash recovery, relink moved files when opening on another PC
+- Hardware-accelerated export on Windows, Mac and Linux (on by default): up to about 2× faster
+  with little or no quality loss (on NVIDIA, tuned to give files of a similar size)
 
 \* HEIC decoding depends on the bundled ffmpeg build.
 

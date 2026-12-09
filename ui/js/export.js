@@ -44,13 +44,10 @@ export async function openExport() {
   const res = h("select", {}, RES.map((r) => h("option", { value: r.id, selected: r.id === lsGet("ps.res", "1920x1080") }, r.label)));
   const fps = h("select", {}, [25, 30, 60].map((f) => h("option", { value: f, selected: String(f) === lsGet("ps.fps", "30") }, `${f} frames/sec${f === 30 ? " (recommended)" : ""}`)));
   const qual = h("select", {}, QUAL.map((q) => h("option", { value: q.id, selected: q.id === lsGet("ps.q", "high") }, q.label)));
-  // The Mac's video hardware or a graphics card is several times faster than software encoding.
+  // The Mac's video hardware or a graphics card can make the video up to twice as fast.
   const hw = await api.hardwareEncoder().catch(() => null);
   const hwName = hw === "Mac" ? "this Mac's video hardware" : hw === "Intel" ? "your Intel graphics" : `your ${hw} graphics card`;
-  const enc = hw ? h("select", {}, [
-    ["hardware", `Fast — uses ${hwName} (recommended)`],
-    ["x264", "Smaller file — slower, uses the processor"],
-  ].map(([v, l]) => h("option", { value: v, selected: v === lsGet("ps.enc", "hardware") }, l))) : null;
+  const accel = h("input", { type: "checkbox", checked: lsGet("ps.enc", "hardware") !== "x264" });
   const notes = [];
   if (empties) notes.push(h("div", { class: "note warn" }, `⚠ ${empties} photo box(es) are empty and will show only the background.`));
   if (missing) notes.push(h("div", { class: "note warn" }, `⚠ ${missing} file(s) are missing and will be blank.`));
@@ -64,7 +61,8 @@ export async function openExport() {
       h("label", { class: "row" }, h("span", { class: "lbl" }, "Size"), res),
       h("label", { class: "row" }, h("span", { class: "lbl" }, "Frame rate"), fps),
       h("label", { class: "row" }, h("span", { class: "lbl" }, "Quality"), qual),
-      enc ? h("label", { class: "row" }, h("span", { class: "lbl" }, "Speed"), enc) : null,
+      h("label", { class: "row check" }, h("span", { class: "lbl" }, "Speed"), accel, "Use hardware acceleration if available"),
+      h("p", { class: "muted small" }, hw ? `Exports faster using ${hwName}. Untick to use only the processor.` : "No supported video hardware was found, so the processor will make the video."),
       h("div", { class: "kv" }, h("span", {}, "Length"), h("b", {}, fmtTime(tl.total))),
       h("p", { class: "muted small" }, "Creates a standard MP4 (H.264 + AAC) that plays on any TV, projector, laptop or YouTube."),
       notes),
@@ -83,11 +81,11 @@ export async function openExport() {
         }
         return true;
       },
-      value: () => ({ path: pathInp.value.trim(), res: res.value, fps: +fps.value, q: qual.value, enc: enc ? enc.value : "x264" }),
+      value: () => ({ path: pathInp.value.trim(), res: res.value, fps: +fps.value, q: qual.value, enc: accel.checked ? "hardware" : "x264" }),
     }],
   });
   if (!go) return;
-  lsSet("ps.lastExport", go.path); lsSet("ps.res", go.res); lsSet("ps.fps", String(go.fps)); lsSet("ps.q", go.q); if (enc) lsSet("ps.enc", go.enc);
+  lsSet("ps.lastExport", go.path); lsSet("ps.res", go.res); lsSet("ps.fps", String(go.fps)); lsSet("ps.q", go.q); lsSet("ps.enc", go.enc);
   const [w, hgt] = go.res.split("x").map(Number);
   const q = QUAL.find((x) => x.id === go.q);
   await runExport({ path: /\.mp4$/i.test(go.path) ? go.path : go.path + ".mp4", w, h: hgt, fps: go.fps, crf: q.crf, preset: q.preset, encoder: go.enc });
